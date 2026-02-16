@@ -1,0 +1,702 @@
+﻿
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Planter</title>
+  <style>
+    :root { --fg:#e7e7e7; --line:#3b3b3b; --panel:#0b0b0b; }
+    * { box-sizing:border-box; font-family:'Courier New', Courier, monospace; }
+    body { margin:0; background:radial-gradient(circle at top,#121212 0%,#070707 60%,#000 100%); color:var(--fg); }
+    .app { max-width:1100px; margin:0 auto; padding:10px; }
+    .panel { border:1px solid var(--line); background:var(--panel); padding:8px; margin-bottom:8px; }
+    .topbar { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+    .topbar-left,.topbar-right { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    button,select { background:#000; color:var(--fg); border:1px solid #555; padding:6px 8px; cursor:pointer; font-size:13px; }
+    button:disabled { opacity:.4; cursor:not-allowed; }
+    .screen-wrap { overflow-x:auto; white-space:pre; }
+    #screen { white-space:pre; overflow-x:auto; width:fit-content; min-width:800px; line-height:1.35; font-size:14px; }
+    .actions { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:6px; margin-top:6px; }
+    .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:8px; margin-top:8px; }
+    .card { border:1px solid var(--line); padding:6px; white-space:normal; }
+    #log { border:1px solid var(--line); height:130px; overflow-y:auto; padding:6px; white-space:normal; font-size:12px; }
+    .overlay { position:fixed; inset:0; background:rgba(0,0,0,.92); color:#fff; display:none; align-items:center; justify-content:center; padding:14px; z-index:10; }
+    .overlay-box { border:1px solid #666; max-width:560px; width:100%; padding:12px; white-space:pre-wrap; background:rgba(0,0,0,.8); }
+    .scan { pointer-events:none; position:fixed; inset:0; background:repeating-linear-gradient(to bottom,rgba(255,255,255,.03) 0,rgba(255,255,255,.03) 1px,rgba(0,0,0,.03) 2px,rgba(0,0,0,.03) 3px); }
+    #blackout { position:fixed; inset:0; background:#000; opacity:0; pointer-events:none; transition:opacity 1.5s; z-index:18; }
+    #blackout.active { opacity:1; }
+    @media (max-width:840px){ #screen{min-width:800px;} .app{padding:8px;} }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="panel topbar">
+      <div class="topbar-left">
+        <span data-i18n="ui_language">Language</span>
+        <select id="langSelect"></select>
+      </div>
+      <div class="topbar-right">
+        <button id="muteBtn">[ MUTE ]</button>
+        <button id="resetBtn" data-i18n="ui_reset">Reset Save</button>
+      </div>
+    </div>
+
+    <div class="panel screen-wrap"><div id="screen"></div></div>
+
+    <div class="panel">
+      <span data-i18n="ui_actions">[ ACTIONS ]</span>
+      <div class="actions">
+        <button id="btnLabor" data-i18n="cmd_labor"></button>
+        <button id="btnProcess" data-i18n="cmd_process"></button>
+        <button id="btnEat" data-i18n="cmd_eat"></button>
+        <button id="btnSleep" data-i18n="cmd_sleep"></button>
+        <button id="btnUpgrade" data-i18n="cmd_upgrade"></button>
+        <button id="btnMarket" data-i18n="cmd_market"></button>
+      </div>
+    </div>
+
+    <div class="panel" id="marketPanel" style="display:none"></div>
+    <div class="panel" id="upgradePanel" style="display:none"></div>
+
+    <div class="panel">
+      <span data-i18n="ui_log">&gt;&gt; LOG</span>
+      <div id="log"></div>
+    </div>
+  </div>
+
+  <div class="scan"></div>
+
+  <div class="overlay" id="sleepOverlay"><div class="overlay-box" id="sleepOverlayBody"></div></div>
+  <div class="overlay" id="languageOverlay">
+    <div class="overlay-box">
+      <div data-i18n="lang_title">Language Select</div>
+      <div data-i18n="lang_desc">Choose your language before operation.</div>
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+        <select id="languageStartSelect"></select>
+        <button id="languageStartBtn" data-i18n="lang_start">Start</button>
+      </div>
+    </div>
+  </div>
+  <div class="overlay" id="endingOverlay"><div class="overlay-box" id="endingText"></div></div>
+  <div id="blackout"></div>
+
+  <script>
+    (() => {
+      const SAVE_KEY = 'planter_save_v120';
+      const TICK_MS = 1000;
+      const GAME_MIN_PER_TICK = 3;
+      const MINUTES_PER_DAY = 1440;
+      const DAYS_PER_SEASON = 30;
+      const DAYS_PER_YEAR = 120;
+      const CLEAR_YEAR = 11;
+      const HUNGER_DECAY_PER_MIN = 0.023;
+      const STARVE_LIFE_LOSS_PER_MIN = 0.05;
+      const OVERWORK_LIFE_PENALTY = 0.2;
+      const SLEEP_MIN_REQUIRED = 360;
+      const SLEEP_MIN_RECOVERY = 600;
+      const SLEEP_RECOVERY_LIFE = 0.5;
+      const SLEEP_DEFICIT_LIFE_PENALTY = 1.0;
+
+      const TRANSLATIONS = {
+        JP: {
+          title: "国家主導型・温室管理システム", region: "トーオー社会主義民主共和国", date_year: "年", date_day: "日",
+          season_spring: "春", season_summer: "夏", season_autumn: "秋", season_winter: "冬", time_prefix: "時刻",
+          stat_life: "寿命", stat_energy: "エナジー", stat_hunger: "空腹度", stat_cash: "所持金", due_prefix: "支払期限",
+          greenhouse_title: "温室管理", slot: "スロット", empty_slot: "空きスロット", growth: "成長", honey_prod: "ハチミツ",
+          process_status: "加工状況", none: "なし", active: "稼働中", cmd_labor: "(A) 労働", cmd_process: "(P) 加工",
+          cmd_eat: "(E) 食事", cmd_sleep: "(S) 睡眠", cmd_upgrade: "(U) 設備", cmd_market: "(M) 市場",
+          log_welcome: "システム稼働。10年間生存せよ。", log_sleep: "睡眠を実行。市民よ、明日の労働に備えよ。",
+          log_hunger_warn: "警告：空腹度が危険水準。", log_maintenance: "維持費の支払いが完了。", log_gameover: "生命活動の停止を確認。国家に栄光あれ。", msg_sleep_confirm: "翌朝06:00まで眠りますか？ (Y/N)",
+          item_potato: "泥付きジャガイモ", item_cabbage: "共和国キャベツ", item_turnip: "厚顔なカブ", item_pumpkin: "耐寒性カボチャ", item_eggplant: "貴族の白ナス",
+          item_pansy: "灰色のパンジー", item_rose: "労働者の赤いバラ", item_lily: "官僚の百合", item_dahlia: "鋼鉄のダリア", item_sunflower: "共和国の太陽",
+          item_bread: "しょぼくれたパン", item_canned: "合成肉の缶詰", item_sausage: "燻製ソーセージ", item_stew: "共和国特製シチュー", item_fullcourse: "官僚のフルコース"
+        },
+        EN: {
+          title: "STATE MANAGEMENT SYSTEM", region: "TO-OH REPUBLIC", date_year: "YEAR", date_day: "DAY",
+          season_spring: "SPRING", season_summer: "SUMMER", season_autumn: "AUTUMN", season_winter: "WINTER", time_prefix: "TIME",
+          stat_life: "LIFE", stat_energy: "ENERGY", stat_hunger: "HUNGER", stat_cash: "CASH", due_prefix: "Due",
+          greenhouse_title: "GREENHOUSE", slot: "Slot", empty_slot: "Empty Slot", growth: "Growth", honey_prod: "HONEY",
+          process_status: "PROCESS", none: "None", active: "ACTIVE", cmd_labor: "(A) Labor", cmd_process: "(P) Process",
+          cmd_eat: "(E) Eat", cmd_sleep: "(S) Sleep", cmd_upgrade: "(U) Upgrade", cmd_market: "(M) Market",
+          log_welcome: "SYSTEM READY. SURVIVE 10 YEARS.", log_sleep: "Sleep cycle complete. Prepare for work.",
+          log_hunger_warn: "WARNING: HUNGER CRITICAL.", log_maintenance: "Maintenance cost paid.", log_gameover: "Vital signs lost. Glory to the Republic.", msg_sleep_confirm: "Sleep until 06:00? (Y/N)",
+          item_potato: "Muddy Potato", item_cabbage: "Republic Cabbage", item_turnip: "Brazen Turnip", item_pumpkin: "Hardy Pumpkin", item_eggplant: "Noble Eggplant",
+          item_pansy: "Gray Pansy", item_rose: "Worker's Rose", item_lily: "Bureaucrat's Lily", item_dahlia: "Steel Dahlia", item_sunflower: "Republic Sun",
+          item_bread: "Soggy Bread", item_canned: "Canned Rations", item_sausage: "Smoked Sausage", item_stew: "Republic Stew", item_fullcourse: "Bureaucrat's Feast"
+        },
+        "ZH-Hans": {
+          title: "国家主导型・温室管理系统", region: "托奥社会主义民主共和国", date_year: "年", date_day: "日",
+          season_spring: "春", season_summer: "夏", season_autumn: "秋", season_winter: "冬", time_prefix: "时刻",
+          stat_life: "寿命", stat_energy: "精力", stat_hunger: "饥饿度", stat_cash: "持有金", due_prefix: "支付期限",
+          greenhouse_title: "温室管理", slot: "槽位", empty_slot: "空槽位", growth: "生长", honey_prod: "蜂蜜", process_status: "加工",
+          none: "无", active: "运行中", cmd_labor: "(A) 劳动", cmd_process: "(P) 加工", cmd_eat: "(E) 进食", cmd_sleep: "(S) 睡眠", cmd_upgrade: "(U) 设备", cmd_market: "(M) 市场",
+          log_welcome: "系统启动。请生存10年。", log_sleep: "睡眠执行完毕。市民，准备明天的劳动。", log_hunger_warn: "警告：饥饿度处于危险水平。", log_maintenance: "维护费支付完成。", log_gameover: "生命活动停止。荣耀归于共和国。", msg_sleep_confirm: "要睡到第二天06:00吗？ (Y/N)",
+          item_potato: "带泥土豆", item_cabbage: "共和国卷心菜", item_turnip: "厚颜芜菁", item_pumpkin: "耐寒南瓜", item_eggplant: "贵族白茄子",
+          item_pansy: "灰色三色堇", item_rose: "劳动者的红玫瑰", item_lily: "官僚的百合", item_dahlia: "钢铁大丽花", item_sunflower: "共和国的太阳",
+          item_bread: "干瘪的面包", item_canned: "合成肉罐头", item_sausage: "熏制香肠", item_stew: "共和国特制炖菜", item_fullcourse: "官僚的全餐"
+        },
+        "ZH-Hant": {
+          title: "國家主導型・溫室管理系統", region: "托奧社會主義民主共和國", date_year: "年", date_day: "日",
+          season_spring: "春", season_summer: "夏", season_autumn: "秋", season_winter: "冬", time_prefix: "時刻",
+          stat_life: "壽命", stat_energy: "精力", stat_hunger: "飢餓度", stat_cash: "持有金", due_prefix: "支付期限",
+          greenhouse_title: "溫室管理", slot: "槽位", empty_slot: "空槽位", growth: "生長", honey_prod: "蜂蜜", process_status: "加工",
+          none: "無", active: "運行中", cmd_labor: "(A) 勞動", cmd_process: "(P) 加工", cmd_eat: "(E) 進食", cmd_sleep: "(S) 睡眠", cmd_upgrade: "(U) 設備", cmd_market: "(M) 市場",
+          log_welcome: "系統啟動。請生存10年。", log_sleep: "睡眠執行完畢。市民，準備明天的勞動。", log_hunger_warn: "警告：飢餓度處於危險水平。", log_maintenance: "維護費支付完成。", log_gameover: "生命活動停止。榮耀歸於共和國。", msg_sleep_confirm: "要睡到第二天06:00嗎？ (Y/N)",
+          item_potato: "帶泥馬鈴薯", item_cabbage: "共和國捲心菜", item_turnip: "厚顏蕪爾", item_pumpkin: "耐寒南瓜", item_eggplant: "貴族白茄子",
+          item_pansy: "灰色三色堇", item_rose: "勞動者的紅玫瑰", item_lily: "官僚的百合", item_dahlia: "鋼鐵大麗花", item_sunflower: "共和國的太陽",
+          item_bread: "乾癟的面包", item_canned: "合成肉罐頭", item_sausage: "燻製香腸", item_stew: "共和國特製燉菜", item_fullcourse: "官僚的全餐"
+        },
+        KR: {
+          title: "국가 주도형 온실 관리 시스템", region: "토오 사회주의 민주 공화국", date_year: "년", date_day: "일",
+          season_spring: "봄", season_summer: "여름", season_autumn: "가을", season_winter: "겨울", time_prefix: "시각",
+          stat_life: "수명", stat_energy: "에너지", stat_hunger: "허기", stat_cash: "소지금", due_prefix: "지불 기한",
+          greenhouse_title: "온실 관리", slot: "슬롯", empty_slot: "빈 슬롯", growth: "성장", honey_prod: "꿀", process_status: "가공",
+          none: "없음", active: "가동 중", cmd_labor: "(A) 노동", cmd_process: "(P) 가공", cmd_eat: "(E) 식사", cmd_sleep: "(S) 수면", cmd_upgrade: "(U) 설비", cmd_market: "(M) 시장",
+          log_welcome: "시스템 가동. 10년간 생존하라.", log_sleep: "수면 완료. 시민이여, 내일의 노동을 준비하라。", log_hunger_warn: "경고: 허기가 위험 수준입니다。", log_maintenance: "유지비 지불 완료。", log_gameover: "생명 활동 정지 확인. 공화국에 영광 있으라。", msg_sleep_confirm: "내일 아침 06:00까지 주무시겠습니까? (Y/N)",
+          item_potato: "진흙 묻은 감자", item_cabbage: "공화국 양배추", item_turnip: "뻔뻔한 순무", item_pumpkin: "내한성 호박", item_eggplant: "귀족의 흰 가지",
+          item_pansy: "회색 팬지", item_rose: "노동자의 붉은 장미", item_lily: "관료의 백합", item_dahlia: "강철 다알리아", item_sunflower: "공화국의 태양",
+          item_bread: "초라한 빵", item_canned: "합성육 통조림", item_sausage: "훈제 소시지", item_stew: "공화국 특제 스튜", item_fullcourse: "관료의 풀코스"
+        },
+        RU: {
+          title: "СИСТЕМА УПРАВЛЕНИЯ ТЕПЛИЦЕЙ", region: "РЕСПУБЛИКА ТО-О", date_year: "ГОД", date_day: "ДЕНЬ",
+          season_spring: "ВЕСНА", season_summer: "ЛЕТО", season_autumn: "ОСЕНЬ", season_winter: "ЗИМА", time_prefix: "ВРЕМЯ",
+          stat_life: "ЖИЗНЬ", stat_energy: "ЭНЕРГИЯ", stat_hunger: "ГОЛОД", stat_cash: "ДЕНЬГИ", due_prefix: "СРОК",
+          greenhouse_title: "ТЕПЛИЦА", slot: "Слот", empty_slot: "Пусто", growth: "Рост", honey_prod: "МЕД", process_status: "ОБРАБОТКА",
+          none: "Нет", active: "АКТИВНО", cmd_labor: "(A) ТРУД", cmd_process: "(P) ОБРАБОТКА", cmd_eat: "(E) ЕДА", cmd_sleep: "(S) СОН", cmd_upgrade: "(U) УЛУЧШЕНИЕ", cmd_market: "(M) РЫНОК",
+          log_welcome: "СИСТЕМА ГОТОВА. ВЫЖИВИТЕ 10 ЛЕТ。", log_sleep: "Сон завершен. Готовьтесь к труду。", log_hunger_warn: "ВНИМАНИЕ: КРИТИЧЕСКИЙ ГОЛОД。", log_maintenance: "Расходы на содержание оплачены。", log_gameover: "Пульс отсутствует. Слава Республике。", msg_sleep_confirm: "Спать до 06:00 завтрашнего дня? (Y/N)",
+          item_potato: "Грязный картофель", item_cabbage: "Республиканская капуста", item_turnip: "Наглая репа", item_pumpkin: "Морозостойкая тыква", item_eggplant: "Благородный баклажан",
+          item_pansy: "Серые анютины глазки", item_rose: "Роза рабочего", item_lily: "Лилия бюрократа", item_dahlia: "Стальной георгин", item_sunflower: "Солнце Республики",
+          item_bread: "Черствый хлеб", item_canned: "Консервы из синтетического мяса", item_sausage: "Копченая колбаса", item_stew: "Спецрагу Республики", item_fullcourse: "Обед бюрократа"
+        },
+        DE: {
+          title: "STAATSVERWALTUNGSSYSTEM", region: "REPUBLIK TO-OH", date_year: "JAHR", date_day: "TAG",
+          season_spring: "FRÜHLING", season_summer: "SOMMER", season_autumn: "HERBST", season_winter: "WINTER", time_prefix: "ZEIT",
+          stat_life: "LEBEN", stat_energy: "ENERGIE", stat_hunger: "HUNGER", stat_cash: "GELD", due_prefix: "FÄLLIG",
+          greenhouse_title: "GEWÄCHSHAUS", slot: "Slot", empty_slot: "Leer", growth: "Wachstum", honey_prod: "HONIG", process_status: "PROZESS",
+          none: "Keine", active: "AKTIV", cmd_labor: "(A) Arbeit", cmd_process: "(P) Verarbeiten", cmd_eat: "(E) Essen", cmd_sleep: "(S) Schlaf", cmd_upgrade: "(U) Upgrade", cmd_market: "(M) Markt",
+          log_welcome: "SYSTEM BEREIT. ÜBERLEBE 10 JAHRE。", log_sleep: "Schlafzyklus beendet. An die Arbeit。", log_hunger_warn: "WARNUNG: HUNGER KRITISCH。", log_maintenance: "Wartungskosten bezahlt。", log_gameover: "Lebenszeichen verloren. Ruhm der Republik。", msg_sleep_confirm: "Bis morgen 06:00 Uhr schlafen? (Y/N)",
+          item_potato: "Schlammige Kartoffel", item_cabbage: "Republik-Kohl", item_turnip: "Dreiste Rübe", item_pumpkin: "Winterharter Kürbis", item_eggplant: "Adlige Aubergine",
+          item_pansy: "Graues Stiefmütterchen", item_rose: "Arbeiterrose", item_lily: "Bürokratenlilie", item_dahlia: "Stahldahlie", item_sunflower: "Sonne der Republik",
+          item_bread: "Kümmerliches Brot", item_canned: "Synthetikfleisch-Dose", item_sausage: "Räucherwurst", item_stew: "Republik-Eintopf", item_fullcourse: "Bürokraten-Menü"
+        },
+        FR: {
+          title: "SYSTÈME DE GESTION D'ÉTAT", region: "RÉPUBLIQUE DE TO-OH", date_year: "AN", date_day: "JOUR",
+          season_spring: "PRINTEMPS", season_summer: "ÉTÉ", season_autumn: "AUTOMNE", season_winter: "HIVER", time_prefix: "HEURE",
+          stat_life: "VIE", stat_energy: "ÉNERGIE", stat_hunger: "FAIM", stat_cash: "ARGENT", due_prefix: "Dû",
+          greenhouse_title: "SERRE", slot: "Emplacement", empty_slot: "Vide", growth: "Croissance", honey_prod: "MIEL", process_status: "TRAITEMENT",
+          none: "Aucun", active: "ACTIF", cmd_labor: "(A) Travail", cmd_process: "(P) Traiter", cmd_eat: "(E) Manger", cmd_sleep: "(S) Dormir", cmd_upgrade: "(U) Améliorer", cmd_market: "(M) Marché",
+          log_welcome: "SYSTÈME PRÊT. SURVIVEZ 10 ANS。", log_sleep: "Cycle de sommeil terminé. Au travail。", log_hunger_warn: "ATTENTION : FAIM CRITIQUE。", log_maintenance: "Frais d'entretien payés。", log_gameover: "Signes vitaux perdus. Gloire à la République。", msg_sleep_confirm: "Dormir jusqu'à demain 06:00 ? (Y/N)",
+          item_potato: "Pomme de terre boueuse", item_cabbage: "Chou de la République", item_turnip: "Navet effronté", item_pumpkin: "Citrouille résistante", item_eggplant: "Aubergine noble",
+          item_pansy: "Pensée grise", item_rose: "Rose du travailleur", item_lily: "Lys du bureaucrate", item_dahlia: "Dahlia d'acier", item_sunflower: "Soleil de la République",
+          item_bread: "Pain minable", item_canned: "Conserve de viande synthétique", item_sausage: "Saucisse fumée", item_stew: "Ragoût spécial République", item_fullcourse: "Menu complet du bureaucrate"
+        },
+        ES: {
+          title: "SISTEMA DE GESTIÓN ESTATAL", region: "REPÚBLICA DE TO-OH", date_year: "AÑO", date_day: "DÍA",
+          season_spring: "PRIMAVERA", season_summer: "VERANO", season_autumn: "OTOÑO", season_winter: "INVIERNO", time_prefix: "HORA",
+          stat_life: "VIDA", stat_energy: "ENERGÍA", stat_hunger: "HAMBRE", stat_cash: "DINERO", due_prefix: "Vence",
+          greenhouse_title: "INVERNADERO", slot: "Ranura", empty_slot: "Vacío", growth: "Crecim.", honey_prod: "MIEL", process_status: "PROCESO",
+          none: "Ninguno", active: "ACTIVO", cmd_labor: "(A) Trabajo", cmd_process: "(P) Procesar", cmd_eat: "(E) Comer", cmd_sleep: "(S) Dormir", cmd_upgrade: "(U) Mejora", cmd_market: "(M) Mercado",
+          log_welcome: "SISTEMA LISTO. SOBREVIVE 10 AÑOS。", log_sleep: "Sueño completado. A trabajar。", log_hunger_warn: "ADVERTENCIA: HAMBRE CRÍTICA。", log_maintenance: "Mantenimiento pagado。", log_gameover: "Signos vitales perdidos. Gloria a la República。", msg_sleep_confirm: "¿Dormir hasta las 06:00 de mañana? (Y/N)",
+          item_potato: "Patata fangosa", item_cabbage: "Repollo de la República", item_turnip: "Nabo descarado", item_pumpkin: "Calabaza resistente", item_eggplant: "Berenjena noble",
+          item_pansy: "Pensamiento gris", item_rose: "Rosa del obrero", item_lily: "Lirio del burócrata", item_dahlia: "Dalia de acero", item_sunflower: "Sol de la República",
+          item_bread: "Pan lamentable", item_canned: "Lata de carne sintética", item_sausage: "Salchicha ahumada", item_stew: "Estofado especial República", item_fullcourse: "Menú de burócrata"
+        },
+        PT: {
+          title: "SISTEMA DE GESTÃO ESTATAL", region: "REPÚBLICA DE TO-OH", date_year: "ANO", date_day: "DIA",
+          season_spring: "PRIMAVERA", season_summer: "VERÃO", season_autumn: "OUTONO", season_winter: "INVERNO", time_prefix: "HORA",
+          stat_life: "VIDA", stat_energy: "ENERGIA", stat_hunger: "FOME", stat_cash: "DINHEIRO", due_prefix: "Vence",
+          greenhouse_title: "ESTUFA", slot: "Slot", empty_slot: "Vazio", growth: "Cresc.", honey_prod: "MEL", process_status: "PROCESSO",
+          none: "Nenhum", active: "ATIVO", cmd_labor: "(A) Trabalho", cmd_process: "(P) Processar", cmd_eat: "(E) Comer", cmd_sleep: "(S) Dormir", cmd_upgrade: "(U) Melhoria", cmd_market: "(M) Mercado",
+          log_welcome: "SISTEMA PRONTO. SOBREVIVA 10 ANOS。", log_sleep: "Sono concluído. Ao trabalho。", log_hunger_warn: "AVISO: FOME CRÍTICA。", log_maintenance: "Manutenção paga。", log_gameover: "Sinais vitais perdidos. Glória à República。", msg_sleep_confirm: "Dormir até às 06:00 de amanhã? (Y/N)",
+          item_potato: "Batata lamacenta", item_cabbage: "Repolho da República", item_turnip: "Nabo atrevido", item_pumpkin: "Abóbora resistente", item_eggplant: "Beringela nobre",
+          item_pansy: "Amor-perfeito cinza", item_rose: "Rosa do operário", item_lily: "Lírio do burocrata", item_dahlia: "Dália de aço", item_sunflower: "Sol da República",
+          item_bread: "Pão deplorável", item_canned: "Lata de carne sintética", item_sausage: "Enchido fumado", item_stew: "Guisado especial República", item_fullcourse: "Menu completo do burocrata"
+        },
+        IT: {
+          title: "SISTEMA DI GESTIONE STATALE", region: "REPUBBLICA DI TO-OH", date_year: "ANNO", date_day: "GIORNO",
+          season_spring: "PRIMAVERA", season_summer: "ESTATE", season_autumn: "AUTUNNO", season_winter: "INVERNO", time_prefix: "ORA",
+          stat_life: "VITA", stat_energy: "ENERGIA", stat_hunger: "FAME", stat_cash: "DENARO", due_prefix: "Scad.",
+          greenhouse_title: "SERRA", slot: "Slot", empty_slot: "Vuoto", growth: "Crescita", honey_prod: "MIELE", process_status: "PROCESSO",
+          none: "Nessuno", active: "ATTIVO", cmd_labor: "(A) Lavoro", cmd_process: "(P) Processare", cmd_eat: "(E) Mangiare", cmd_sleep: "(S) Dormire", cmd_upgrade: "(U) Migliora", cmd_market: "(M) Mercato",
+          log_welcome: "SISTEMA PRONTO. SOPRAVVIVI 10 ANNI。", log_sleep: "Sonno completato. Al lavoro。", log_hunger_warn: "ATTENZIONE: FAME CRITICA。", log_maintenance: "Manutenzione pagata。", log_gameover: "Segni vitali persi. Gloria alla Repubblica。", msg_sleep_confirm: "Dormire fino alle 06:00 di domani? (Y/N)",
+          item_potato: "Patata infangata", item_cabbage: "Cavolo della Repubblica", item_turnip: "Rapa sfacciata", item_pumpkin: "Zucca resistente", item_eggplant: "Melanzana nobile",
+          item_pansy: "Viola grigia", item_rose: "Rosa dell'operaio", item_lily: "Giglio del burocrate", item_dahlia: "Dalia d'acciaio", item_sunflower: "Sole della Repubblica",
+          item_bread: "Pane misero", item_canned: "Lattina di carne sintetica", item_sausage: "Salsiccia affumicata", item_stew: "Stufato speciale Repubblica", item_fullcourse: "Menu del burocrate"
+        },
+        AR: {
+          title: "نظام إدارة الدولة", region: "جمهورية تو-أوه", date_year: "سنة", date_day: "يوم",
+          season_spring: "ربيع", season_summer: "صيف", season_autumn: "خريف", season_winter: "شتاء", time_prefix: "وقت",
+          stat_life: "حياة", stat_energy: "طاقة", stat_hunger: "جوع", stat_cash: "مال", due_prefix: "استحقاق",
+          greenhouse_title: "دفيئة", slot: "خانة", empty_slot: "فارغ", growth: "نمو", honey_prod: "عسل", process_status: "معالجة",
+          none: "لا شيء", active: "نشط", cmd_labor: "(A) عمل", cmd_process: "(P) معالجة", cmd_eat: "(E) أكل", cmd_sleep: "(S) نوم", cmd_upgrade: "(U) ترقية", cmd_market: "(M) سوق",
+          log_welcome: "النظام جاهز. ابق على قيد الحياة 10 سنوات。", log_sleep: "اكتمل النوم. استعد للعمل。", log_hunger_warn: "تحذير: الجوع حرج。", log_maintenance: "تم دفع تكاليف الصيانة。", log_gameover: "فقدت العلامات الحيوية. المجد للجمهورية。", msg_sleep_confirm: "هل تنام حتى الساعة 06:00 صباح الغد؟ (Y/N)",
+          item_potato: "بطاطس موحلة", item_cabbage: "ملفوف الجمهورية", item_turnip: "لفت وقح", item_pumpkin: "يقطين مقاوم", item_eggplant: "باذنجان نبيل",
+          item_pansy: "بانسي رمادي", item_rose: "وردة العامل", item_lily: "زنبق البيروقراطي", item_dahlia: "داليا فولاذية", item_sunflower: "شمس الجمهورية",
+          item_bread: "خبز رديء", item_canned: "لحم اصطناعي معلب", item_sausage: "نقانق مدخنة", item_stew: "حساء الجمهورية الخاص", item_fullcourse: "وجبة البيروقراطي الكاملة"
+        }
+      };
+      const LANG_LABELS = {
+        EN: 'English', JP: '日本語', 'ZH-Hans': '简体中文', 'ZH-Hant': '繁體中文', KR: '한국어', RU: 'Русский',
+        DE: 'Deutsch', FR: 'Français', ES: 'Español', PT: 'Português', IT: 'Italiano', AR: 'العربية'
+      };
+      const UI_DEFAULTS = {
+        ui_language: 'Language', ui_reset: 'Reset Save', ui_actions: '[ ACTIONS ]', ui_log: '>> LOG',
+        lang_title: 'Language Select', lang_desc: 'Choose your language before operation.', lang_start: 'Start', confirm_reset: 'Delete local save data and restart?',
+        stat: 'STAT', slots: 'Slots', day: 'Day', due: 'Due', date: 'DATE', time: 'TIME', cash: 'CASH', honey: 'HONEY', process: 'PROCESS', greenhouse: 'GREENHOUSE',
+        days_left: 'Days left', ready: '[READY]', bee_active: 'Bee: ACTIVE',
+        warn_stable: 'STATE STABLE.', warn_hunger: 'HUNGER LEVEL CRITICAL. SELL OR STARVE.', warn_energy: 'ENERGY LOW. CONSIDER SLEEP.', warn_life: 'LIFESPAN COLLAPSE IMMINENT.',
+        sleep_overlay_title: 'SLEEP MODE ACTIVE', sleep_overlay_hint: 'Press (S) to wake manually. Forced wake-up at 06:00.', sleep_overlay_elapsed: 'Elapsed', sleep_overlay_recovered: 'Recovered',
+        market: '[ MARKET ]', inventory: '[ INVENTORY ]', upgrade_ops: '[ UPGRADE & OPERATIONS ]', harvest: '[ HARVEST ]', buy_plant: 'Buy & Plant', sell: 'Sell',
+        purchase: 'Purchase', installed: 'Installed', inventory_empty: 'Inventory Empty', raw_honey: 'Raw Honey', sell_10_honey: 'Sell 10 Honey', mute_on: '[ MUTE ]', mute_off: '[ UNMUTE ]',
+        label_veg: 'VEG', label_flower: 'FLOWER', label_processed: 'Processed', label_raw: 'Raw', unit_min: 'min',
+        log_start: 'SYSTEM READY. SURVIVE 10 YEARS.', log_sleep_start: 'SLEEP STARTED.', log_sleep_stop: 'SLEEP STOPPED.', log_forced_wakeup: 'FORCED WAKE-UP AT 06:00.',
+        log_sleep_deficit: 'SLEEP DEFICIT: -{penalty}% LIFE ({mins}min).', log_sleep_recovery: 'DEEP REST: +{bonus}% LIFE ({mins}min).', log_withered: 'SLOT {slot}: {name} WITHERED.', log_ready: 'SLOT {slot}: {name} READY TO HARVEST.',
+        log_maintenance_paid: 'MAINTENANCE PAID: -{cost} Luu ({season}).', log_maintenance_failed: 'MAINTENANCE FAILED. GREENHOUSE FROZEN. ALL PLANTS LOST.', log_ration: 'RATION ARRIVED: SAD BREAD (+20 Hunger / +10 Energy).',
+        log_no_process: 'NO PROCESS TARGET.', log_process_done: 'PROCESS COMPLETE: {name} => {value} Luu', log_no_edible: 'NO EDIBLE CROP IN INVENTORY.', log_ate: 'ATE: {name} (Hunger +{hunger}%).',
+        log_planted: 'PLANTED: {name} on SLOT {slot}', log_harvested: 'HARVESTED: {name}', log_sold: 'SOLD: {name} +{value} Luu', log_sold_honey: 'SOLD RAW HONEY: +{value} Luu',
+        log_purchased: 'PURCHASED: {name} -{cost} Luu',
+        log_not_enough_honey: 'NOT ENOUGH HONEY.', log_exhausted_labor: 'EXHAUSTED WORK: -0.2% LIFE.', log_not_enough_money: 'NOT ENOUGH Luu.', log_no_slot: 'NO EMPTY SLOT IN GREENHOUSE.',
+        log_upgrade_done: 'UPGRADE COMPLETE: {name}', log_upgrade_owned: '{name} already installed.', log_game_over: 'GAME OVER: LIFESPAN REACHED 0%.', log_lang_changed: 'LANGUAGE CHANGED: {lang}',
+        ending_lines: ['CONGRATULATIONS !','THANK YOU FOR PLAYING THIS FXXKING GAME.','','--- STAFF ROLL ---','[ PROJECT AUTHOR ]','YuzukoUnderson','[ SPECIFICATIONS DESIGN ]','Gemini (Flash 3)','[ CORE CODING & LOGIC ]','Codex','[ SYSTEM AUDIT ]','Copilot & DeepSeek','[ SUPREME AUDIT ]','Claude (Sonnet 4.5)','','STATE IS CONTINUING.','RESUME YOUR WORK, CITIZEN.']
+      };
+      for (const code of Object.keys(TRANSLATIONS)) {
+        TRANSLATIONS[code] = { ...UI_DEFAULTS, ...TRANSLATIONS[code], lang_name: LANG_LABELS[code] || code };
+      }
+
+      const VEGETABLES = [
+        { id: 'potato', nameKey: 'item_potato', seed: 50, sell: 10, growth: 4320, hunger: 42, desc: 'Mud that keeps workers alive.' },
+        { id: 'cabbage', nameKey: 'item_cabbage', seed: 200, sell: 100, growth: 7200, hunger: 30, desc: 'Stable civic staple.' },
+        { id: 'turnip', nameKey: 'item_turnip', seed: 800, sell: 1200, growth: 11520, hunger: 20, desc: 'Cash efficiency turning point.' },
+        { id: 'pumpkin', nameKey: 'item_pumpkin', seed: 2500, sell: 6000, growth: 17280, hunger: 8, desc: 'Long-term investment.' },
+        { id: 'eggplant', nameKey: 'item_eggplant', seed: 6000, sell: 20000, growth: 25920, hunger: 2, desc: 'Purely for sale.' }
+      ];
+      const FLOWERS = [
+        { id: 'pansy', nameKey: 'item_pansy', seed: 500, sell: 1000, growth: 5760, q: 1, mult: 5 },
+        { id: 'rose', nameKey: 'item_rose', seed: 2500, sell: 5000, growth: 10080, q: 2, mult: 6 },
+        { id: 'lily', nameKey: 'item_lily', seed: 8000, sell: 16000, growth: 17280, q: 3, mult: 7 },
+        { id: 'dahlia', nameKey: 'item_dahlia', seed: 20000, sell: 40000, growth: 25920, q: 4, mult: 8 },
+        { id: 'sun', nameKey: 'item_sunflower', seed: 50000, sell: 100000, growth: 36000, q: 5, mult: 10 }
+      ];
+      const CROPS = [...VEGETABLES, ...FLOWERS];
+      const CROP_BY_ID = Object.fromEntries(CROPS.map((c) => [c.id, c]));
+      const RATIONS = [
+        { id: 'bread', nameKey: 'item_bread', price: 200, hunger: 20, energy: 10, life: 0 },
+        { id: 'canned', nameKey: 'item_canned', price: 600, hunger: 45, energy: 20, life: 0 },
+        { id: 'sausage', nameKey: 'item_sausage', price: 1500, hunger: 70, energy: 40, life: 0 },
+        { id: 'stew', nameKey: 'item_stew', price: 3500, hunger: 100, energy: 60, life: 0 },
+        { id: 'fullcourse', nameKey: 'item_fullcourse', price: 8000, hunger: 100, energy: 100, life: 0.5 }
+      ];
+      const UPGRADES = [
+        { id: 'coop', name: '共同農場のコネ', price: 5000, desc: '秒間 +5 Luu' },
+        { id: 'processor', name: '自動加工機', price: 15000, desc: 'Auto process queue' },
+        { id: 'watering', name: '自動散水システム', price: 20000, desc: 'No wither risk' }
+      ];
+      const SEASONS = ['Spring', 'Summer', 'Autumn', 'Winter'];
+      const MAINTENANCE = { Spring: 1000, Summer: 500, Autumn: 1000, Winter: 3000 };
+
+      const state = load() || freshState();
+      normalizeState(state);
+
+      const el = {
+        langSelect: document.getElementById('langSelect'), languageStartSelect: document.getElementById('languageStartSelect'), languageStartBtn: document.getElementById('languageStartBtn'),
+        languageOverlay: document.getElementById('languageOverlay'), muteBtn: document.getElementById('muteBtn'), resetBtn: document.getElementById('resetBtn'),
+        screen: document.getElementById('screen'), marketPanel: document.getElementById('marketPanel'), upgradePanel: document.getElementById('upgradePanel'), log: document.getElementById('log'),
+        sleepOverlay: document.getElementById('sleepOverlay'), sleepOverlayBody: document.getElementById('sleepOverlayBody'), endingOverlay: document.getElementById('endingOverlay'), endingText: document.getElementById('endingText'), blackout: document.getElementById('blackout'),
+        btnLabor: document.getElementById('btnLabor'), btnProcess: document.getElementById('btnProcess'), btnEat: document.getElementById('btnEat'), btnSleep: document.getElementById('btnSleep'),
+        btnUpgrade: document.getElementById('btnUpgrade'), btnMarket: document.getElementById('btnMarket')
+      };
+
+      let timer = null;
+      let endingMode = false;
+      let sleepTransition = false;
+      let disableSave = false;
+      const audio = createAudioSystem();
+
+      initLanguageSelectors();
+      bindActions();
+      updateLanguage(state.lang, false);
+      renderAll();
+      if (!state.languageChosen) el.languageOverlay.style.display = 'flex';
+      start();
+
+      function freshState() {
+        return { minute: 360, year: 1, seasonIndex: 0, dayOfSeason: 1, absoluteDay: 1, pendingYearRollover: false, life: 100, hunger: 100, energy: 100, cash: 800, sleeping: false, sleepMinutesSince6: 0, sleepSessionMin: 0, sleepSessionGain: 0,
+          slots: [null, null], inventory: [], processQueue: [], honey: 0, nextRationDay: 5, auto: { coop: false, processor: false, watering: false },
+          showMarket: false, showUpgrade: false, gameOver: false, endingSeen: false, lang: 'EN', languageChosen: false, mute: false, logs: [] };
+      }
+      function normalizeState(s) {
+        if (typeof s.year !== 'number' || typeof s.seasonIndex !== 'number' || typeof s.dayOfSeason !== 'number') {
+          const legacyDay = typeof s.day === 'number' ? s.day : 1;
+          const yearIndex = Math.floor((legacyDay - 1) / DAYS_PER_YEAR);
+          const dayInYear = ((legacyDay - 1) % DAYS_PER_YEAR) + 1;
+          s.year = yearIndex + 1;
+          s.seasonIndex = Math.floor((dayInYear - 1) / DAYS_PER_SEASON);
+          s.dayOfSeason = ((dayInYear - 1) % DAYS_PER_SEASON) + 1;
+          s.absoluteDay = legacyDay;
+        }
+        s.absoluteDay ??= ((s.year - 1) * DAYS_PER_YEAR) + (s.seasonIndex * DAYS_PER_SEASON) + s.dayOfSeason;
+        s.pendingYearRollover ??= false;
+        s.sleepMinutesSince6 ??= 0; s.sleepSessionMin ??= 0; s.sleepSessionGain ??= 0; s.slots ??= [null, null]; s.inventory ??= []; s.processQueue ??= [];
+        s.auto ??= { coop: false, processor: false, watering: false }; s.logs ??= []; s.lang = TRANSLATIONS[s.lang] ? s.lang : 'EN'; s.languageChosen = typeof s.languageChosen === 'boolean' ? s.languageChosen : true;
+        s.mute = !!s.mute; if (!s.logs.length) s.logs.push(rawLogText('log_welcome'));
+      }
+      function t(key, vars = {}) {
+        const table = TRANSLATIONS[state.lang] || TRANSLATIONS.EN;
+        const template = table[key] ?? TRANSLATIONS.EN[key] ?? key;
+        if (typeof template !== 'string') return template;
+        return template.replace(/\{(\w+)\}/g, (_, name) => vars[name] ?? `{${name}}`);
+      }
+      function updateLanguage(lang, pushLog = true) {
+        state.lang = TRANSLATIONS[lang] ? lang : 'EN';
+        document.documentElement.lang = state.lang === 'JP' ? 'ja' : 'en';
+        document.querySelectorAll('[data-i18n]').forEach((node) => { node.textContent = t(node.dataset.i18n); });
+        el.langSelect.value = state.lang; el.languageStartSelect.value = state.lang; el.muteBtn.textContent = state.mute ? t('mute_off') : t('mute_on');
+        if (pushLog) addLog('log_lang_changed', { lang: `${state.lang} ${TRANSLATIONS[state.lang].lang_name}` });
+        renderAll(); save();
+      }
+      function rawLogText(key, vars = {}) { const template = TRANSLATIONS.EN[key] ?? key; return template.replace(/\{(\w+)\}/g, (_, name) => vars[name] ?? `{${name}}`); }
+      function initLanguageSelectors() {
+        const options = Object.keys(TRANSLATIONS).map((code) => `<option value="${code}">${code} - ${TRANSLATIONS[code].lang_name}</option>`).join('');
+        el.langSelect.innerHTML = options; el.languageStartSelect.innerHTML = options; el.langSelect.value = state.lang; el.languageStartSelect.value = state.lang;
+        el.langSelect.addEventListener('change', () => { audio.playClickSound(); updateLanguage(el.langSelect.value); });
+        el.languageStartBtn.addEventListener('click', () => { audio.playClickSound(); state.languageChosen = true; updateLanguage(el.languageStartSelect.value, false); el.languageOverlay.style.display = 'none'; save(); });
+      }
+      function bindActions() {
+        el.resetBtn.addEventListener('click', () => {
+          audio.playClickSound();
+          if (!confirm(t('confirm_reset'))) return;
+          resetAllSavesAndState();
+        });
+        el.muteBtn.addEventListener('click', () => { state.mute = !state.mute; audio.playClickSound(); el.muteBtn.textContent = state.mute ? t('mute_off') : t('mute_on'); save(); });
+        el.btnLabor.addEventListener('click', () => { audio.playClickSound(); doLabor(); });
+        el.btnProcess.addEventListener('click', () => { audio.playClickSound(); doProcess(); });
+        el.btnEat.addEventListener('click', () => { audio.playClickSound(); doEat(); });
+        el.btnSleep.addEventListener('click', () => { audio.playClickSound(); toggleSleep(); });
+        el.btnUpgrade.addEventListener('click', () => { audio.playClickSound(); state.showUpgrade = !state.showUpgrade; state.showMarket = false; renderAll(); });
+        el.btnMarket.addEventListener('click', () => { audio.playClickSound(); state.showMarket = !state.showMarket; state.showUpgrade = false; renderAll(); });
+        document.addEventListener('keydown', (e) => {
+          if (state.gameOver || endingMode || sleepTransition || el.languageOverlay.style.display === 'flex') return;
+          const k = e.key.toLowerCase();
+          if (k === 'a') doLabor(); if (k === 'p') doProcess(); if (k === 'e') doEat(); if (k === 's') toggleSleep();
+          if (k === 'u') { state.showUpgrade = !state.showUpgrade; state.showMarket = false; renderAll(); }
+          if (k === 'm') { state.showMarket = !state.showMarket; state.showUpgrade = false; renderAll(); }
+        });
+      }
+      function start() { if (timer) clearInterval(timer); timer = setInterval(tick, TICK_MS); }
+      function tick() {
+        if (state.gameOver || endingMode || sleepTransition || el.languageOverlay.style.display === 'flex') return;
+        advanceMinutes(GAME_MIN_PER_TICK, false);
+        checkEnding(); checkGameOver();
+        if (state.hunger <= 0 && state.minute % 60 === 0) audio.playAlertSound();
+        renderAll(); if (state.minute % 10 === 0) save();
+      }
+      function advanceMinutes(count, sleepMode) {
+        for (let i = 0; i < count; i += 1) {
+          advanceOneMinute(sleepMode);
+        }
+      }
+      function advanceOneMinute(sleepMode) {
+        state.minute += 1;
+        if (state.minute >= MINUTES_PER_DAY) {
+          state.minute = 0;
+          onMidnight();
+        }
+        passiveChanges(sleepMode);
+        progressPlants();
+        progressAutoProcessor();
+        runCalendarEvents();
+      }
+      function onMidnight() {
+        state.absoluteDay += 1;
+        if (state.seasonIndex === 3 && state.dayOfSeason === 30) {
+          state.pendingYearRollover = true;
+          return;
+        }
+        if (state.dayOfSeason < 30) {
+          state.dayOfSeason += 1;
+          return;
+        }
+        state.dayOfSeason = 1;
+        state.seasonIndex = (state.seasonIndex + 1) % 4;
+      }
+      function passiveChanges(sleepMode) {
+        if (state.auto.coop) state.cash += 5;
+        if (sleepMode) { state.sleepMinutesSince6 += 1; state.sleepSessionMin += 1; const before = state.energy; state.energy = clamp(state.energy + 0.2, 0, 100); state.sleepSessionGain += state.energy - before; }
+        state.hunger = clamp(state.hunger - HUNGER_DECAY_PER_MIN, 0, 100);
+        if (state.hunger <= 0) {
+          state.life = clamp(state.life - STARVE_LIFE_LOSS_PER_MIN, 0, 100);
+        }
+        if (state.minute === 360) {
+          if (state.sleepMinutesSince6 < SLEEP_MIN_REQUIRED) {
+            state.life = clamp(state.life - SLEEP_DEFICIT_LIFE_PENALTY, 0, 100);
+            addLog('log_sleep_deficit', { penalty: SLEEP_DEFICIT_LIFE_PENALTY, mins: state.sleepMinutesSince6 });
+          } else if (state.sleepMinutesSince6 >= SLEEP_MIN_RECOVERY) {
+            state.life = clamp(state.life + SLEEP_RECOVERY_LIFE, 0, 100);
+            addLog('log_sleep_recovery', { bonus: SLEEP_RECOVERY_LIFE, mins: state.sleepMinutesSince6 });
+          }
+          state.sleepMinutesSince6 = 0;
+          if (state.pendingYearRollover) {
+            state.year += 1;
+            state.seasonIndex = 0;
+            state.dayOfSeason = 1;
+            state.pendingYearRollover = false;
+          }
+        }
+      }
+      function progressPlants() {
+        state.slots = state.slots.map((slot, idx) => {
+          if (!slot) return null;
+          if (!slot.harvested) {
+            slot.elapsed += 1; const crop = CROP_BY_ID[slot.cropId];
+            if (!state.auto.watering && state.minute === 1430 && Math.random() < 0.002) { addLog('log_withered', { slot: idx + 1, name: cropLabel(crop) }); return null; }
+            if (slot.elapsed >= crop.growth) { slot.harvested = true; slot.elapsed = crop.growth; addLog('log_ready', { slot: idx + 1, name: cropLabel(crop) }); }
+          }
+          return slot;
+        });
+        let gain = 0;
+        for (const slot of state.slots) { if (!slot || !slot.harvested) continue; const crop = CROP_BY_ID[slot.cropId]; if (typeof crop.q === 'number') gain += crop.q * 0.05; }
+        state.honey += gain;
+      }
+      function progressAutoProcessor() {
+        if (!state.auto.processor) return;
+        if (!state.processQueue.length) { const target = nextRawInventoryItem(); if (target) state.processQueue.push(target); }
+        if (!state.processQueue.length) return;
+        state.processQueue[0].progress += 1; finalizeProcessIfDone();
+      }
+      function runCalendarEvents() {
+        if (state.minute === 0 && state.dayOfSeason === 25) {
+          const season = currentSeasonName(); const cost = MAINTENANCE[season];
+          if (state.cash >= cost) { state.cash -= cost; addLog('log_maintenance_paid', { cost, season: t(`season_${season.toLowerCase()}`) }); }
+          else { state.slots = [null, null]; addLog('log_maintenance_failed'); }
+        }
+        if (state.minute === 360 && state.absoluteDay === state.nextRationDay) { state.hunger = clamp(state.hunger + 20, 0, 100); state.energy = clamp(state.energy + 10, 0, 100); addLog('log_ration'); state.nextRationDay += 5; }
+      }
+      function doLabor() {
+        if (state.gameOver || endingMode) return;
+        advanceMinutes(10, false);
+        state.cash += 5;
+        if (state.energy <= 0) {
+          state.life = clamp(state.life - OVERWORK_LIFE_PENALTY, 0, 100);
+          addLog('log_exhausted_labor');
+          audio.playAlertSound();
+        } else state.energy = clamp(state.energy - 4, 0, 100);
+        checkEnding();
+        checkGameOver();
+        renderAll();
+      }
+      function doProcess() {
+        if (state.gameOver || endingMode) return;
+        const target = state.processQueue[0] || nextRawInventoryItem();
+        if (!target) { addLog('log_no_process'); renderAll(); return; }
+        if (!state.processQueue.length) state.processQueue.push(target);
+        if (state.energy > 0) state.energy = clamp(state.energy - 2, 0, 100);
+        else {
+          state.life = clamp(state.life - OVERWORK_LIFE_PENALTY, 0, 100);
+          addLog('log_exhausted_labor');
+          audio.playAlertSound();
+        }
+        target.progress += 1;
+        finalizeProcessIfDone();
+        checkGameOver();
+        renderAll();
+      }
+      function finalizeProcessIfDone() {
+        const item = state.processQueue[0]; if (!item || item.progress < 100) return;
+        const crop = CROP_BY_ID[item.cropId]; const mul = typeof crop.mult === 'number' ? crop.mult : 1;
+        item.value = crop.sell * mul; item.processed = true;
+        if (typeof crop.q === 'number') { const bonus = Math.floor(state.honey * crop.q * crop.q * 2); item.value += bonus; state.honey = Math.max(0, state.honey - crop.q * 8); }
+        addLog('log_process_done', { name: cropLabel(crop), value: item.value }); state.processQueue.shift();
+      }
+      function doEat() {
+        if (state.gameOver || endingMode) return;
+        const item = state.inventory.find((v) => typeof CROP_BY_ID[v.cropId].hunger === 'number');
+        if (!item) { addLog('log_no_edible'); renderAll(); return; }
+        const crop = CROP_BY_ID[item.cropId]; state.hunger = clamp(state.hunger + crop.hunger, 0, 100); removeInventoryItem(item.id); addLog('log_ate', { name: cropLabel(crop), hunger: crop.hunger }); renderAll();
+      }
+      async function toggleSleep() {
+        if (state.gameOver || endingMode || sleepTransition) return;
+        if (!confirm(t('msg_sleep_confirm'))) return;
+        sleepTransition = true;
+        setActionLock();
+        state.sleeping = true;
+        state.sleepSessionMin = 0;
+        state.sleepSessionGain = 0;
+        addLog('log_sleep');
+        renderAll();
+        el.blackout.classList.add('active');
+        await wait(1500);
+        const minutesToNextMorning = (MINUTES_PER_DAY - state.minute) + 360;
+        advanceMinutes(minutesToNextMorning, true);
+        state.sleeping = false;
+        addLog('log_sleep_stop');
+        checkEnding();
+        checkGameOver();
+        renderAll();
+        save();
+        await wait(300);
+        el.blackout.classList.remove('active');
+        await wait(1500);
+        sleepTransition = false;
+        setActionLock();
+      }
+      function buySeed(cropId) {
+        const empty = state.slots.findIndex((s) => s === null); if (empty < 0) { addLog('log_no_slot'); renderAll(); return; }
+        const crop = CROP_BY_ID[cropId]; if (state.cash < crop.seed) { addLog('log_not_enough_money'); renderAll(); return; }
+        state.cash -= crop.seed; state.slots[empty] = { cropId, elapsed: 0, harvested: false }; if (state.energy > 0) state.energy = clamp(state.energy - 1, 0, 100);
+        addLog('log_purchased', { name: cropLabel(crop), cost: crop.seed });
+        addLog('log_planted', { name: cropLabel(crop), slot: empty + 1 }); audio.playPlantSound(); renderAll();
+      }
+      function harvestSlot(slotIdx) {
+        const slot = state.slots[slotIdx]; if (!slot || !slot.harvested) return;
+        const crop = CROP_BY_ID[slot.cropId]; state.inventory.push({ id: crypto.randomUUID(), cropId: slot.cropId, progress: 0, processed: false, value: crop.sell });
+        state.slots[slotIdx] = null; if (state.energy > 0) state.energy = clamp(state.energy - 1, 0, 100); addLog('log_harvested', { name: cropLabel(crop) }); renderAll();
+      }
+      function sellItem(itemId) { const item = state.inventory.find((v) => v.id === itemId); if (!item) return; const crop = CROP_BY_ID[item.cropId]; state.cash += item.value; removeInventoryItem(itemId); addLog('log_sold', { name: cropLabel(crop), value: item.value }); renderAll(); }
+      function sellRawHoney() { if (state.honey < 10) { addLog('log_not_enough_honey'); renderAll(); return; } state.honey -= 10; state.cash += 35; addLog('log_sold_honey', { value: 35 }); renderAll(); }
+      function buyUpgrade(id) {
+        const up = UPGRADES.find((u) => u.id === id); if (!up) return;
+        if (state.auto[id]) { addLog('log_upgrade_owned', { name: up.name }); renderAll(); return; }
+        if (state.cash < up.price) { addLog('log_not_enough_money'); renderAll(); return; }
+        state.cash -= up.price; state.auto[id] = true; addLog('log_purchased', { name: up.name, cost: up.price }); addLog('log_upgrade_done', { name: up.name }); renderAll();
+      }
+      function buyRation(id) {
+        const item = RATIONS.find((r) => r.id === id);
+        if (!item) return;
+        if (state.cash < item.price) { addLog('log_not_enough_money'); renderAll(); return; }
+        state.cash -= item.price;
+        state.hunger = clamp(state.hunger + item.hunger, 0, 100);
+        state.energy = clamp(state.energy + item.energy, 0, 100);
+        state.life = clamp(state.life + item.life, 0, 100);
+        addLog('log_purchased', { name: t(item.nameKey), cost: item.price });
+        addLog('log_ate', { name: t(item.nameKey), hunger: item.hunger });
+        renderAll();
+      }
+      function nextRawInventoryItem() { const queued = new Set(state.processQueue.map((i) => i.id)); return state.inventory.find((i) => !i.processed && !queued.has(i.id)) || null; }
+      function removeInventoryItem(id) { state.inventory = state.inventory.filter((i) => i.id !== id); state.processQueue = state.processQueue.filter((i) => i.id !== id); }
+      function checkGameOver() { if (state.life <= 0) { state.gameOver = true; addLog('log_game_over'); } }
+      function checkEnding() {
+        if (state.endingSeen || endingMode) return;
+        if (!(state.year === CLEAR_YEAR && state.seasonIndex === 0 && state.dayOfSeason === 1 && state.minute >= 360)) return;
+        endingMode = true; clearInterval(timer); launchEnding();
+      }
+      function launchEnding() {
+        const lines = t('ending_lines'); const text = Array.isArray(lines) ? lines.join('\n') : TRANSLATIONS.EN.ending_lines.join('\n'); let i = 0; el.endingOverlay.style.display = 'flex';
+        const typer = setInterval(() => {
+          i += 1; el.endingText.textContent = text.slice(0, i);
+          if (i >= text.length) {
+            clearInterval(typer); state.endingSeen = true;
+            const close = () => { el.endingOverlay.style.display = 'none'; endingMode = false; document.removeEventListener('keydown', close); start(); };
+            document.addEventListener('keydown', close);
+          }
+        }, 35);
+      }
+      function renderAll() { renderScreen(); renderMarket(); renderUpgrade(); renderLog(); renderSleepOverlay(); setActionLock(); }
+      function renderScreen() {
+        const season = currentSeasonName();
+        const due = nextDueInfo();
+        const dueSeasonName = SEASONS[due.seasonIndex];
+        const dueCost = MAINTENANCE[dueSeasonName];
+        const slotsText = state.slots.map((slot, idx) => {
+          if (!slot) return `${idx + 1}. [..........] ${t('empty_slot')}`;
+          const crop = CROP_BY_ID[slot.cropId]; const pct = Math.min(100, Math.floor((slot.elapsed / crop.growth) * 100)); const leftDays = Math.ceil(Math.max(0, crop.growth - slot.elapsed) / MINUTES_PER_DAY);
+          const bee = typeof crop.q === 'number' ? ` (${t('bee_active')} Lv.${crop.q})` : ''; const ready = slot.harvested ? ` ${t('ready')}` : '';
+          return `${idx + 1}. [${progressBar(pct)}] ${cropLabel(crop)} - ${pad3(pct)}% ${t('growth')} (${leftDays} ${t('days_left')})${bee}${ready}`;
+        }).join('\n');
+        const activeProcess = state.processQueue[0]; const processText = activeProcess ? `${cropLabel(CROP_BY_ID[activeProcess.cropId])} ${pad3(activeProcess.progress)}/100` : t('none');
+        let warn = t('warn_stable'); if (state.hunger <= 0) warn = t('warn_hunger'); else if (state.energy <= 10) warn = t('warn_energy'); else if (state.life <= 20) warn = t('warn_life'); if (state.sleeping) warn = `${t('sleep_overlay_title')} | ${warn}`;
+        el.screen.textContent = [
+          '============================================================',
+          ` [ PLANTER ] ${t('title')}  | ${t('region')}`,
+          '============================================================',
+          ` [ DATE ] ${t('date_year')} ${state.year} ${t('date_day')} ${state.dayOfSeason} (${t(`season_${season.toLowerCase()}`)}) | [ ${t('time_prefix')} ] ${displayTime(state.minute)}`,
+          ` [ ${t('stat')} ] ${t('stat_life')}: ${padPct(state.life)} | ${t('stat_energy')}: ${padPct(state.energy)} | ${t('stat_hunger')}: ${padPct(state.hunger)}${state.hunger <= 0 ? ' (!)' : ''}`,
+          ` [ ${t('stat_cash')} ] ${padMoney(state.cash)} Luu (${t('due_prefix')}: ${padMoney(dueCost)} Luu on ${t('date_year')} ${due.year} ${t('date_day')} 25 ${t(`season_${dueSeasonName.toLowerCase()}`)})`,
+          ` [ ${t('honey_prod')} ] ${state.honey.toFixed(1).padStart(6, ' ')} units | [ ${t('process_status')} ] ${processText}`,
+          '------------------------------------------------------------', ` [ ${t('greenhouse_title')} ] ${state.slots.filter(Boolean).length}/2 ${t('slots')}`,
+          slotsText, '------------------------------------------------------------', ` ${t('ui_actions')}`, ` ${t('cmd_labor')} ${t('cmd_process')} ${t('cmd_eat')}`,
+          ` ${t('cmd_sleep')} ${t('cmd_upgrade')} ${t('cmd_market')}`, '============================================================', ` >> LOG: ${warn}`
+        ].join('\n');
+      }
+      function renderMarket() {
+        el.marketPanel.style.display = state.showMarket ? 'block' : 'none';
+        if (!state.showMarket) return;
+        const vegCards = VEGETABLES.map((v) => `<div class="card"><div>[${t('label_veg')}] ${cropLabel(v)}</div><div>${t('sell')}: ${v.sell}L | ${t('date_day')}: ${Math.ceil(v.growth / MINUTES_PER_DAY)}</div><div>Hunger +${v.hunger}%</div><div>${v.desc}</div><button data-buy="${v.id}">${t('buy_plant')}</button></div>`).join('');
+        const flowerCards = FLOWERS.map((f) => `<div class="card"><div>[${t('label_flower')}] ${cropLabel(f)}</div><div>${t('sell')}: ${f.sell}L | ${t('date_day')}: ${Math.ceil(f.growth / MINUTES_PER_DAY)}</div><div>Nectar Lv.${f.q} | x${f.mult}</div><button data-buy="${f.id}">${t('buy_plant')}</button></div>`).join('');
+        const invCards = state.inventory.length ? state.inventory.map((item) => `<div class="card"><div>${cropLabel(CROP_BY_ID[item.cropId])}</div><div>${item.processed ? t('label_processed') : `${t('label_raw')} ${item.progress}/100`} | ${item.value}L</div><button data-sell="${item.id}">${t('sell')}</button></div>`).join('') : `<div class="card">${t('inventory_empty')}</div>`;
+        const rationCards = RATIONS.map((r) => `<div class="card"><div>${t(r.nameKey)}</div><div>${r.price} Luu</div><div>H+${r.hunger}% / E+${r.energy}%${r.life > 0 ? ` / L+${r.life}%` : ''}</div><button data-ration="${r.id}">${t('buy_plant')}</button></div>`).join('');
+        el.marketPanel.innerHTML = `${t('market')}<div class="cards">${vegCards}${flowerCards}</div><hr style="border-color:#333;margin:8px 0;"/>[ RATIONS ]<div class="cards">${rationCards}</div><hr style="border-color:#333;margin:8px 0;"/>${t('inventory')}<div class="cards">${invCards}<div class="card"><div>${t('raw_honey')}</div><div>35L / 10</div><button id="sellHoneyBtn">${t('sell_10_honey')}</button></div></div>`;
+        el.marketPanel.querySelectorAll('[data-buy]').forEach((node) => node.addEventListener('click', () => { audio.playPlantSound(); buySeed(node.dataset.buy); }));
+        el.marketPanel.querySelectorAll('[data-sell]').forEach((node) => node.addEventListener('click', () => { audio.playClickSound(); sellItem(node.dataset.sell); }));
+        el.marketPanel.querySelectorAll('[data-ration]').forEach((node) => node.addEventListener('click', () => { audio.playClickSound(); buyRation(node.dataset.ration); }));
+        const sellHoneyBtn = document.getElementById('sellHoneyBtn'); if (sellHoneyBtn) sellHoneyBtn.addEventListener('click', () => { audio.playClickSound(); sellRawHoney(); });
+      }
+      function renderUpgrade() {
+        el.upgradePanel.style.display = state.showUpgrade ? 'block' : 'none'; if (!state.showUpgrade) return;
+        const upCards = UPGRADES.map((u) => `<div class="card"><div>${u.name}</div><div>${u.price} Luu</div><div>${u.desc}</div><button data-up="${u.id}" ${state.auto[u.id] ? 'disabled' : ''}>${state.auto[u.id] ? t('installed') : t('purchase')}</button></div>`).join('');
+        const harvestBtns = state.slots.map((slot, i) => `<button data-harvest="${i}" ${slot && slot.harvested ? '' : 'disabled'}>${t('harvest')} ${i + 1}</button>`).join(' ');
+        el.upgradePanel.innerHTML = `${t('upgrade_ops')}<div class="cards">${upCards}</div><hr style="border-color:#333;margin:8px 0;"/>${harvestBtns}`;
+        el.upgradePanel.querySelectorAll('[data-up]').forEach((node) => node.addEventListener('click', () => { audio.playClickSound(); buyUpgrade(node.dataset.up); }));
+        el.upgradePanel.querySelectorAll('[data-harvest]').forEach((node) => node.addEventListener('click', () => { audio.playClickSound(); harvestSlot(Number(node.dataset.harvest)); }));
+      }
+      function renderLog() { el.log.innerHTML = state.logs.map((line) => `<div>${escapeHtml(line)}</div>`).join(''); el.log.scrollTop = el.log.scrollHeight; }
+      function renderSleepOverlay() {
+        if (!state.sleeping) { el.sleepOverlay.style.display = 'none'; return; }
+        el.sleepOverlay.style.display = 'flex';
+        el.sleepOverlayBody.textContent = [t('sleep_overlay_title'), '', t('sleep_overlay_hint'), '', `${t('sleep_overlay_elapsed')}: ${padDay(state.sleepSessionMin)} ${t('unit_min')}`, `${t('sleep_overlay_recovered')}: +${state.sleepSessionGain.toFixed(1)} Energy`, `${t('time_prefix')}: ${displayTime(state.minute)} / ${internalTime(state.minute)}`].join('\n');
+      }
+      function setActionLock() { const lock = state.gameOver || endingMode || sleepTransition || el.languageOverlay.style.display === 'flex'; [el.btnLabor, el.btnProcess, el.btnEat, el.btnSleep, el.btnUpgrade, el.btnMarket].forEach((btn) => { btn.disabled = lock; }); }
+      function addLog(key, vars = {}) {
+        const season = currentSeasonName();
+        const stamp = `${t('date_year')} ${state.year} ${t('date_day')} ${state.dayOfSeason} ${t(`season_${season.toLowerCase()}`)} ${displayTime(state.minute)}`;
+        state.logs.push(`${stamp} | ${t(key, vars)}`);
+        if (state.logs.length > 140) state.logs.shift();
+      }
+      function cropLabel(crop) {
+        return t(crop.nameKey || '') || crop.name || crop.id;
+      }
+      function currentSeasonName() { return SEASONS[state.seasonIndex] || 'Spring'; }
+      function nextDueInfo() {
+        if (state.dayOfSeason <= 25) return { year: state.year, seasonIndex: state.seasonIndex };
+        if (state.pendingYearRollover || (state.seasonIndex === 3 && state.dayOfSeason === 30)) return { year: state.year + 1, seasonIndex: 0 };
+        return { year: state.year, seasonIndex: (state.seasonIndex + 1) % 4 };
+      }
+      function displayTime(min) { const t = Math.floor(min / 30) * 30; return `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`; }
+      function internalTime(min) { return `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`; }
+      function padPct(v) { return `${v.toFixed(1).padStart(5, ' ')}%`; }
+      function padMoney(v) { return String(Math.floor(v)).padStart(5, ' '); }
+      function padDay(v) { return String(v).padStart(3, '0'); }
+      function padYear(v) { return String(v).padStart(2, '0'); }
+      function pad3(v) { return String(v).padStart(3, ' '); }
+      function progressBar(pct) { const full = Math.max(0, Math.min(10, Math.floor(pct / 10))); return '#'.repeat(full) + '.'.repeat(10 - full); }
+      function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+      function wait(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+      function save() { if (disableSave) return; localStorage.setItem(SAVE_KEY, JSON.stringify(state)); }
+      function load() { try { const raw = localStorage.getItem(SAVE_KEY); return raw ? JSON.parse(raw) : null; } catch { return null; } }
+      function resetAllSavesAndState() {
+        disableSave = true;
+        if (timer) clearInterval(timer);
+        const keys = [];
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith('planter_')) keys.push(key);
+        }
+        keys.forEach((k) => localStorage.removeItem(k));
+        localStorage.removeItem(SAVE_KEY);
+        location.reload();
+      }
+      function escapeHtml(s) { return String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'); }
+      function createAudioSystem() {
+        let ctx = null;
+        function ensure() { if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)(); if (ctx.state === 'suspended') ctx.resume(); }
+        function env(g, at, a, d, p) { g.gain.cancelScheduledValues(at); g.gain.setValueAtTime(0.0001, at); g.gain.linearRampToValueAtTime(p, at + a); g.gain.exponentialRampToValueAtTime(0.0001, at + a + d); }
+        function playClickSound() { if (state.mute) return; ensure(); const now = ctx.currentTime; const o = ctx.createOscillator(); const g = ctx.createGain(); o.type = 'square'; o.frequency.setValueAtTime(1150, now); o.frequency.exponentialRampToValueAtTime(680, now + 0.04); env(g, now, 0.002, 0.05, 0.05); o.connect(g).connect(ctx.destination); o.start(now); o.stop(now + 0.06); }
+        function playPlantSound() { if (state.mute) return; ensure(); const now = ctx.currentTime; const o = ctx.createOscillator(); const g = ctx.createGain(); o.type = 'sine'; o.frequency.setValueAtTime(220, now); o.frequency.exponentialRampToValueAtTime(120, now + 0.12); env(g, now, 0.004, 0.14, 0.08); o.connect(g).connect(ctx.destination); o.start(now); o.stop(now + 0.16); }
+        function playAlertSound() { if (state.mute) return; ensure(); const now = ctx.currentTime; const o = ctx.createOscillator(); const g = ctx.createGain(); o.type = 'triangle'; o.frequency.setValueAtTime(420, now); o.frequency.setValueAtTime(240, now + 0.08); o.frequency.setValueAtTime(420, now + 0.16); env(g, now, 0.01, 0.24, 0.06); o.connect(g).connect(ctx.destination); o.start(now); o.stop(now + 0.26); }
+        return { playClickSound, playPlantSound, playAlertSound };
+      }
+      window.addEventListener('beforeunload', save);
+    })();
+  </script>
+</body>
+</html>
